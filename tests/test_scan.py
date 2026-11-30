@@ -1,6 +1,7 @@
 """Only synthetic fixtures; no real user directories or cleanup actions."""
 
 import hashlib
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -75,6 +76,73 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(report["hardlink_aliases_not_counted"], 1)
         self.assertEqual(report["files_counted"], 1)
 
+    def test_each_directory_reports_hardlinked_paths_without_zeroing_an_alias(self):
+        original = self.file("one/original", b"shared bytes")
+        (self.root / "two").mkdir()
+        try:
+            os.link(original, self.root / "two/alias")
+        except OSError as exc:
+            self.skipTest(str(exc))
+        report = scanner.scan(self.root)
+        sizes = {r["path"]: r["logical_bytes"] for r in report["top_directories"]}
+        self.assertEqual(sizes, {"one": 12, "two": 12})
+        self.assertEqual(report["logical_bytes_counted"], 12)
+
+    def test_zero_identity_from_direntry_does_not_skip_regular_files(self):
+        self.file("src/data", b"important")
+        real_scandir = os.scandir
+
+        @contextmanager
+        def without_identity(path):
+            with real_scandir(path) as entries:
+                wrapped = []
+                for entry in entries:
+                    meta = entry.stat(follow_symlinks=False)
+                    fields = {key: getattr(meta, key) for key in dir(meta) if key.startswith("st_")}
+                    fields.update(st_dev=0, st_ino=0, st_nlink=0)
+                    info = SimpleNamespace(**fields)
+                    wrapped.append(SimpleNamespace(name=entry.name, path=entry.path,
+                                                   stat=lambda follow_symlinks=False, info=info: info))
+                yield iter(wrapped)
+
+        with patch.object(scanner.os, "scandir", side_effect=without_identity):
+            report = scanner.scan(self.root)
+        self.assertEqual(report["logical_bytes_counted"], 9)
+        self.assertEqual(report["files_counted"], 1)
+
+    def test_nested_python_cache_has_an_owner_without_claiming_foreign_projects(self):
+        self.file("pyproject.toml", b"[project]")
+        self.file("src/pkg/__pycache__/module.pyc", b"generated")
+        self.file("other/package.json", b"{}")
+        self.file("other/__pycache__/foreign.pyc", b"foreign")
+        report = scanner.scan(self.root)
+        hints = {h["path"]: h for h in report["artifact_candidates"]}
+        self.assertEqual(set(hints), {"src/pkg/__pycache__"})
+        self.assertEqual(hints["src/pkg/__pycache__"]["project_path"], ".")
+
+    def test_parent_artifact_owns_nested_dependency_artifacts(self):
+        self.file("package.json", b"{}")
+        self.file("node_modules/pkg/package.json", b"{}")
+        self.file("node_modules/pkg/node_modules/pkg2/index.js", b"nested")
+        report = scanner.scan(self.root)
+        self.assertEqual([h["path"] for h in report["artifact_candidates"]], ["node_modules"])
+
+    def test_shared_artifact_keeps_all_project_marker_evidence(self):
+        self.file("Cargo.toml", b"[package]")
+        self.file("pom.xml", b"<project/>")
+        self.file("target/output", b"generated")
+        report = scanner.scan(self.root)
+        self.assertEqual(len(report["artifact_candidates"]), 1)
+        self.assertEqual(set(report["artifact_candidates"][0]["markers"]), {"Cargo.toml", "pom.xml"})
+
+    def test_python_project_does_not_claim_virtual_environment_caches(self):
+        self.file("pyproject.toml", b"[project]")
+        self.file("custom-env/pyvenv.cfg", b"home = python")
+        self.file("custom-env/lib/__pycache__/package.pyc", b"environment")
+        self.file("src/__pycache__/app.pyc", b"project")
+        report = scanner.scan(self.root)
+        self.assertEqual([h["path"] for h in report["artifact_candidates"]], ["src/__pycache__"])
+
     def test_symlinks_do_not_escape_scope_or_double_count(self):
         self.file("real/data", b"data")
         try:
@@ -117,6 +185,15 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(report["coverage"]["entry_limit_reached"])
         self.assertFalse(report["coverage"]["enumeration_complete"])
 
+    def test_unvisited_directories_are_unknown_instead_of_empty(self):
+        self.file("unvisited/content", b"data")
+        report = scanner.scan(self.root, max_entries=1)
+        self.assertEqual(len(report["top_directories"]), 1)
+        for row in report["top_directories"]:
+            self.assertIsNone(row["logical_bytes"])
+            self.assertFalse(row["size_complete"])
+        self.assertFalse(report["coverage"]["all_entries_counted"])
+
     def test_permission_failure_is_explicit_and_siblings_still_count(self):
         denied = self.file("denied/data", b"not counted").parent
         self.file("keep", b"ok")
@@ -134,6 +211,19 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(report["errors"][0]["reason"], "PermissionError")
         self.assertFalse(report["coverage"]["enumeration_complete"])
         self.assertNotIn("denied", report["empty_directories"])
+        denied_row = next(r for r in report["top_directories"] if r["path"] == "denied")
+        self.assertIsNone(denied_row["logical_bytes"])
+        self.assertFalse(denied_row["size_complete"])
+
+    def test_omissions_propagate_to_candidate_and_include_sample_paths(self):
+        self.file("Cargo.toml", b"[package]")
+        self.file("target/keep", b"known")
+        self.file("target/.private/unique", b"unknown")
+        report = scanner.scan(self.root)
+        candidate = report["artifact_candidates"][0]
+        self.assertFalse(candidate["size_complete"])
+        self.assertFalse(report["coverage"]["all_entries_counted"])
+        self.assertIn({"path": "target/.private", "reason": "protected"}, report["skipped_samples"])
 
     def test_platform_attributes_are_filtered_without_opening_files(self):
         self.assertEqual(scanner.skip_kind(SimpleNamespace(
@@ -163,6 +253,32 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(json.loads(failure.stderr)["error"], "FileNotFoundError")
         with self.assertRaises(ValueError):
             scanner.scan(self.root, max_entries=0)
+
+    def test_json_works_with_chinese_names_and_ascii_stdout(self):
+        self.file("中文 资料.txt", b"ok")
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.root)],
+                                capture_output=True, env=dict(os.environ, PYTHONIOENCODING="ascii"))
+        self.assertEqual(result.returncode, 0, result.stderr.decode("ascii", errors="replace"))
+        self.assertEqual(json.loads(result.stdout)["largest_files"][0]["path"], "中文 资料.txt")
+
+    @unittest.skipUnless(os.name == "nt", "Windows filesystem semantics")
+    def test_windows_marker_and_exclusion_case(self):
+        self.file("PYPROJECT.TOML", b"[project]")
+        self.file(".PYTEST_CACHE/data", b"generated")
+        self.file("EXPORTS/large", b"excluded")
+        report = scanner.scan(self.root, excludes=("exports",))
+        self.assertEqual(report["skipped"]["excluded"], 1)
+        self.assertEqual(len(report["artifact_candidates"]), 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction integration")
+    def test_windows_real_junction_is_not_followed(self):
+        target = self.file("real/data", b"safe").parent
+        junction = self.root / "junction"
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(target)],
+                       check=True, capture_output=True)
+        report = scanner.scan(self.root)
+        self.assertEqual(report["logical_bytes_counted"], 4)
+        self.assertEqual(report["skipped"]["reparse_point"], 1)
 
 
 if __name__ == "__main__":

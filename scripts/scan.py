@@ -17,10 +17,11 @@ import sys
 # Adapted from Kondo's project markers and artifact directory tables (MIT).
 # Copyright (c) 2020 Trent Billington. Full notice: ../references/upstream.md
 # Deliberately only hints: these names never authorize deletion.
+PYTHON_MARKERS = ("pyproject.toml", "setup.py", "requirements.txt")
 ARTIFACT_RULES = (
     ("Node", ("package.json",), ("node_modules", ".angular")),
     ("Rust", ("Cargo.toml",), ("target", ".xwin-cache")),
-    ("Python", ("pyproject.toml", "setup.py", "requirements.txt"),
+    ("Python", PYTHON_MARKERS,
      ("__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".nox")),
     ("Maven", ("pom.xml",), ("target",)),
     ("Gradle", ("build.gradle", "build.gradle.kts"), ("build", ".gradle")),
@@ -29,7 +30,7 @@ ARTIFACT_RULES = (
     ("Dart", ("pubspec.yaml",), ("build", ".dart_tool")),
     ("Swift", ("Package.swift",), (".build", ".swiftpm")),
 )
-MARKERS = {marker for _, markers, _ in ARTIFACT_RULES for marker in markers}
+MARKERS = {os.path.normcase(marker) for _, markers, _ in ARTIFACT_RULES for marker in markers} | {"pyvenv.cfg"}
 PROTECTED = {".git", ".hg", ".svn", ".ssh", ".gnupg", ".aws", ".azure", ".kube", "private", ".private"}
 SYSTEM_PATHS = {"/proc", "/sys", "/dev", "/run", "/System"}
 if os.name == "nt":
@@ -54,7 +55,8 @@ def skip_kind(info):
 
 
 def node():
-    return {"bytes": 0, "files": 0, "entries": 0, "enumerated": False, "markers": set()}
+    return {"bytes": 0, "files": 0, "entries": 0, "enumerated": False,
+            "complete": False, "markers": set()}
 
 
 def protected_path(path):
@@ -67,7 +69,10 @@ def protected_path(path):
 def scan(target, top=15, max_entries=100000, excludes=()):
     if top < 1 or max_entries < 1:
         raise ValueError("top and max_entries must be positive")
-    requested = Path(target).expanduser().absolute()
+    target = Path(target).expanduser()
+    if os.name == "nt" and target.drive and not target.is_absolute():
+        raise ValueError("use an absolute Windows path, not a drive-relative path")
+    requested = target.absolute()
     info = requested.lstat()
     if skip_kind(info) or not stat.S_ISDIR(info.st_mode):
         raise ValueError("target must be a local directory, not a link or placeholder")
@@ -77,8 +82,8 @@ def scan(target, top=15, max_entries=100000, excludes=()):
     device = info.st_dev
     dirs = {root: node()}
     stack, seen_dirs, seen_files = [root], set(), set()
-    largest, skipped, errors = [], Counter(), []
-    visited = error_count = hardlinks = 0
+    largest, skipped, skipped_samples, errors = [], Counter(), [], []
+    visited = error_count = hardlinks = alias_bytes = 0
     limited = False
 
     def error(path, exc):
@@ -86,6 +91,13 @@ def scan(target, top=15, max_entries=100000, excludes=()):
         error_count += 1
         if len(errors) < 20:
             errors.append({"path": str(path.relative_to(root)), "reason": type(exc).__name__})
+        dirs[path if path in dirs else path.parent]["complete"] = False
+
+    def skip(path, reason):
+        skipped[reason] += 1
+        dirs[path if path in dirs else path.parent]["complete"] = False
+        if len(skipped_samples) < 20:
+            skipped_samples.append({"path": path.relative_to(root).as_posix(), "reason": reason})
 
     while stack and not limited:
         current = stack.pop()
@@ -94,13 +106,14 @@ def scan(target, top=15, max_entries=100000, excludes=()):
             fresh = current.lstat()
             reason = skip_kind(fresh)
             if reason or fresh.st_dev != device or not current.resolve().is_relative_to(root):
-                skipped[reason or "boundary"] += 1
+                skip(current, reason or "boundary")
                 continue
             identity = (fresh.st_dev, fresh.st_ino)
             if fresh.st_ino and identity in seen_dirs:
-                skipped["repeated_directory"] += 1
+                skip(current, "repeated_directory")
                 continue
             seen_dirs.add(identity)
+            data["complete"] = True
             with os.scandir(current) as entries:
                 for entry in entries:
                     if visited >= max_entries:
@@ -111,41 +124,48 @@ def scan(target, top=15, max_entries=100000, excludes=()):
                     path = Path(entry.path)
                     relative = path.relative_to(root).as_posix()
                     if protected_path(path):
-                        skipped["protected"] += 1
+                        skip(path, "protected")
                         continue
-                    if any(fnmatch.fnmatchcase(relative, pattern) or
-                           fnmatch.fnmatchcase(path.name, pattern) for pattern in excludes):
-                        skipped["excluded"] += 1
+                    if any(fnmatch.fnmatch(relative, pattern) or
+                           fnmatch.fnmatch(path.name, pattern) for pattern in excludes):
+                        skip(path, "excluded")
                         continue
                     try:
                         meta = entry.stat(follow_symlinks=False)
+                        # Windows DirEntry.stat() can omit volume/file identity.
+                        # A fresh lstat supplies it without following junctions.
+                        if not meta.st_dev and not meta.st_ino:
+                            meta = path.lstat()
                         reason = skip_kind(meta)
                         if reason:
-                            skipped[reason] += 1
+                            skip(path, reason)
                         elif meta.st_dev != device or (stat.S_ISDIR(meta.st_mode) and os.path.ismount(path)):
-                            skipped["filesystem_boundary"] += 1
+                            skip(path, "filesystem_boundary")
                         elif stat.S_ISDIR(meta.st_mode):
                             dirs[path] = node()
                             stack.append(path)
                         elif stat.S_ISREG(meta.st_mode):
-                            if path.name in MARKERS:
-                                data["markers"].add(path.name)
+                            marker = os.path.normcase(path.name)
+                            if marker in MARKERS:
+                                data["markers"].add(marker)
+                            data["bytes"] += meta.st_size
+                            data["files"] += 1
                             identity = (meta.st_dev, meta.st_ino)
                             if meta.st_ino and identity in seen_files:
                                 hardlinks += 1
+                                alias_bytes += meta.st_size
                                 continue
                             if meta.st_ino and meta.st_nlink > 1:
                                 seen_files.add(identity)
-                            data["bytes"] += meta.st_size
-                            data["files"] += 1
                             heapq.heappush(largest, (meta.st_size, relative))
                             if len(largest) > top:
                                 heapq.heappop(largest)
                         else:
-                            skipped["special_file"] += 1
+                            skip(path, "special_file")
                     except OSError as exc:
                         error(path, exc)
                 data["enumerated"] = not limited
+                data["complete"] &= not limited
         except OSError as exc:
             error(current, exc)
 
@@ -154,20 +174,53 @@ def scan(target, top=15, max_entries=100000, excludes=()):
         if path != root:
             dirs[path.parent]["bytes"] += dirs[path]["bytes"]
             dirs[path.parent]["files"] += dirs[path]["files"]
-    rows = [{"path": p.relative_to(root).as_posix(), "logical_bytes": d["bytes"], "files": d["files"]}
-            for p, d in dirs.items() if p != root]
-    ranked = sorted(rows, key=lambda r: (-r["logical_bytes"], r["path"]))
-    candidates = []
+            dirs[path.parent]["complete"] &= dirs[path]["complete"]
+
+    def row(path):
+        data = dirs[path]
+        return {"path": path.relative_to(root).as_posix(),
+                "logical_bytes": data["bytes"] if data["enumerated"] or data["entries"] else None,
+                "files": data["files"], "size_complete": data["complete"]}
+
+    def rank(item):
+        return (-(item["logical_bytes"] or 0), item["path"])
+
+    ranked = sorted((row(p) for p in dirs if p != root), key=rank)
+    candidates = {}
+
+    def add_candidate(path, project, kind, markers):
+        if path in candidates:
+            item = candidates[path]
+            item["project_type"] += ", " + kind
+            item["markers"] = sorted(set(item["markers"]).union(markers))
+        else:
+            candidates[path] = dict(row(path), project_type=kind, markers=markers,
+                                    project_path=project.relative_to(root).as_posix(), requires_review=True)
+
     for project, data in dirs.items():
         for kind, markers, artifacts in ARTIFACT_RULES:
-            matched = sorted(data["markers"].intersection(markers))
+            matched = sorted(m for m in markers if os.path.normcase(m) in data["markers"])
             for name in artifacts if matched else ():
                 path = project / name
                 if path in dirs:
-                    candidates.append({"path": path.relative_to(root).as_posix(),
-                                       "project_type": kind, "markers": matched,
-                                       "logical_bytes": dirs[path]["bytes"], "requires_review": True})
-    candidates.sort(key=lambda r: (-r["logical_bytes"], r["path"]))
+                    add_candidate(path, project, kind, matched)
+    # Python emits bytecode caches alongside nested source packages. The nearest
+    # project marker owns them; another project stops inherited ownership.
+    for path in dirs:
+        if os.path.normcase(path.name) != "__pycache__" or path in candidates:
+            continue
+        for parent in path.parents:
+            if parent not in dirs:
+                break
+            if dirs[parent]["markers"]:
+                markers = [m for m in PYTHON_MARKERS if os.path.normcase(m) in dirs[parent]["markers"]]
+                if markers:
+                    add_candidate(path, parent, "Python", markers)
+                break
+    # The outer dependency/build directory is the review unit, not each package
+    # inside it. Never suggest separately deleting internals of an owned artifact.
+    candidates = sorted((item for path, item in candidates.items()
+                         if not any(parent in candidates for parent in path.parents)), key=rank)
     try:
         disk = dict(zip(("total", "used", "free"), shutil.disk_usage(root)))
     except OSError as exc:
@@ -175,12 +228,15 @@ def scan(target, top=15, max_entries=100000, excludes=()):
         disk = None
     return {
         "root": str(root), "disk_bytes": disk,
-        "logical_bytes_counted": dirs[root]["bytes"], "files_counted": dirs[root]["files"],
+        "logical_bytes_counted": dirs[root]["bytes"] - alias_bytes,
+        "files_counted": dirs[root]["files"] - hardlinks,
         "coverage": {"enumeration_complete": not limited and not error_count,
+                     "all_entries_counted": dirs[root]["complete"],
                      "entry_limit_reached": limited, "entries_visited": visited,
                      "max_entries": max_entries, "excludes": list(excludes),
-                     "note": "Filtered metadata inventory; logical sizes are not reclaimable space. Rankings overlap."},
-        "skipped": dict(skipped), "hardlink_aliases_not_counted": hardlinks,
+                     "note": "Incomplete sizes are lower bounds; null means unscanned. Directory sizes include hardlink paths; only root totals deduplicate. Rankings overlap; sizes are not reclaimable space."},
+        "skipped": dict(skipped), "skipped_samples": skipped_samples,
+        "hardlink_aliases_not_counted": hardlinks,
         "error_count": error_count, "errors": errors,
         "top_directories": ranked[:top],
         "top_level_directories": [r for r in ranked if len(Path(r["path"]).parts) == 1][:top],
@@ -205,14 +261,14 @@ def main():
     parser.add_argument("--max-entries", type=positive, default=100000)
     parser.add_argument("--exclude", action="append", default=[], help="relative path glob or basename, repeatable")
     args = parser.parse_args()
-    if os.name == "nt" and Path(args.path).drive and not Path(args.path).is_absolute():
-        parser.error("use an absolute Windows path, not a drive-relative path")
     try:
         report = scan(args.path, args.top, args.max_entries, args.exclude)
     except (OSError, ValueError) as exc:
-        print(json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
         return 2
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    # ASCII-safe JSON also represents Chinese and surrogate-escaped filenames
+    # losslessly when piped through older Windows or non-UTF-8 terminals.
+    print(json.dumps(report, indent=2))
     return 0
 
 
