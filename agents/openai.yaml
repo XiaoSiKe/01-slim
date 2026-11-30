@@ -1,0 +1,4 @@
+interface:
+  display_name: "零一精简"
+  short_description: "精简项目和文件夹、清理磁盘空间，少建目录，按证据处理并保护重要数据"
+  default_prompt: "使用 $01-slim 整理指定项目或磁盘，减少冗余与目录层级，保护重要内容，在已授权范围内完成本地清理并验证。"
